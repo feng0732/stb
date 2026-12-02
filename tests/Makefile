@@ -10,3 +10,18 @@ all:
 	$(CC) $(INCLUDES) $(CPPFLAGS) -DDEFINE_MAIN -std=c++0x test_cpp_compilation.cpp -lm -lstdc++
 	$(CC) $(INCLUDES) $(CFLAGS) -DIWT_TEST image_write_test.c -lm -o image_write_test
 	$(CC) $(INCLUDES) $(CFLAGS) fuzz_main.c stbi_read_fuzzer.c -lm -o image_fuzzer
+
+# HDR (Radiance RGBE) float decoding, exposure scaling order and edge-case
+# coverage. These tests include the implementation with STB_IMAGE_STATIC and
+# are built/run independently of the default 'all' target.
+hdr_test: test_hdr_exposure test_hdr_conv_roundtrip
+	./test_hdr_exposure
+	./test_hdr_conv_roundtrip
+
+test_hdr_exposure: test_hdr_exposure.c ../stb_image.h
+	$(CC) $(INCLUDES) $(CFLAGS) -std=c99 -O2 -Wall -Wextra $< -lm -o $@
+
+test_hdr_conv_roundtrip: test_hdr_conv_roundtrip.c ../stb_image.h ../stb_image_write.h
+	$(CC) $(INCLUDES) $(CFLAGS) -std=c99 -O2 -Wall -Wextra $< -lm -o $@
+
+.PHONY: hdr_test

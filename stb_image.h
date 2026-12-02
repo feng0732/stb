@@ -312,6 +312,23 @@ RECENT REVISION HISTORY:
 //     stbi_ldr_to_hdr_scale(1.0f);
 //     stbi_ldr_to_hdr_gamma(2.2f);
 //
+// When an HDR (Radiance RGBE) file is loaded through stbi_loadf*, the
+// exponent byte encoded in the file is first reconstructed into linear
+// float values with the canonical RGBE formula, and only afterwards is an
+// optional linear exposure multiplier applied as its own stage:
+//
+//     stbi_hdr_set_exposure(1.0f);   // default; 1.0 returns raw RGBE values
+//     stbi_hdr_to_hdr_scale(1.0f);  // scale-family alias for the same stage
+//
+// The file's RGBE exponent, the exposure parameter and the finite float
+// output range are kept as separate stages: exposure is never folded into
+// the RGBE exponent table and never applied after 8-bit quantization, so
+// positive/negative exponents and extreme bright/dark values keep full
+// float precision, while overflow and non-finite exposure are normalized
+// predictably instead of producing unclassified float results. The
+// stbi_hdr_to_ldr_* controls above belong to the separate 8-bit
+// HDR->LDR tonemap path used by stbi_load* and do not affect stbi_loadf*.
+//
 // Finally, given a filename (or an open file or memory block--see header
 // file for details) containing image data, you can query for the "most
 // appropriate" interface to use (that is, whether the image is HDR or
@@ -509,6 +526,14 @@ STBIDEF stbi_us *stbi_load_from_file_16(FILE *f, int *x, int *y, int *channels_i
 #ifndef STBI_NO_HDR
    STBIDEF void   stbi_hdr_to_ldr_gamma(float gamma);
    STBIDEF void   stbi_hdr_to_ldr_scale(float scale);
+
+   // HDR -> linear float (stbi_loadf*) exposure stage. The exposure is a
+   // direct linear multiplier applied AFTER the file's RGBE exponent has
+   // been reconstructed into float values; 1.0 (the default) is identity.
+   STBIDEF void   stbi_hdr_set_exposure(float exposure);
+   STBIDEF float  stbi_hdr_get_exposure(void);
+   // Scale-family name for the same HDR->float exposure stage.
+   STBIDEF void   stbi_hdr_to_hdr_scale(float scale);
 #endif // STBI_NO_HDR
 
 #ifndef STBI_NO_LINEAR
@@ -649,6 +674,7 @@ STBIDEF int   stbi_zlib_decode_noheader_buffer(char *obuffer, int olen, const ch
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <float.h>  // FLT_MAX for the HDR exposure output-range stage
 
 #if !defined(STBI_NO_LINEAR) || !defined(STBI_NO_HDR)
 #include <math.h>  // ldexp, pow
@@ -1004,7 +1030,7 @@ static int      stbi__psd_info(stbi__context *s, stbi_info_res *res);
 
 #ifndef STBI_NO_HDR
 static int      stbi__hdr_test(stbi__context *s);
-static float   *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri);
+static float   *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri, float exposure);
 static int      stbi__hdr_info(stbi__context *s, stbi_info_res *res);
 #endif
 
@@ -1235,7 +1261,10 @@ static void *stbi__load_main(stbi__context *s, int *x, int *y, int *comp, int re
 
    #ifndef STBI_NO_HDR
    if (stbi__hdr_test(s)) {
-      float *hdr = stbi__hdr_load(s, x,y,comp,req_comp, ri);
+      // The 8-bit HDR->LDR path applies its own gamma/scale tonemap in
+      // stbi__hdr_to_ldr; the new float exposure stage is left at identity
+      // here so this path's historical output is unchanged.
+      float *hdr = stbi__hdr_load(s, x,y,comp,req_comp, ri, 1.0f);
       return stbi__hdr_to_ldr(hdr, *x, *y, req_comp ? req_comp : *comp);
    }
    #endif
@@ -1518,7 +1547,9 @@ static float *stbi__loadf_main(stbi__context *s, int *x, int *y, int *comp, int 
    #ifndef STBI_NO_HDR
    if (stbi__hdr_test(s)) {
       stbi__result_info ri;
-      float *hdr_data = stbi__hdr_load(s,x,y,comp,req_comp, &ri);
+      // HDR float decode: RGBE exponent reconstruction first, then the
+      // user exposure as a separate float stage inside stbi__hdr_load.
+      float *hdr_data = stbi__hdr_load(s,x,y,comp,req_comp, &ri, stbi_hdr_get_exposure());
       if (hdr_data)
          stbi__float_postprocess(hdr_data,x,y,comp,req_comp);
       return hdr_data;
@@ -1643,6 +1674,17 @@ static float stbi__h2l_gamma_i=1.0f/2.2f, stbi__h2l_scale_i=1.0f;
 
 STBIDEF void   stbi_hdr_to_ldr_gamma(float gamma) { stbi__h2l_gamma_i = 1/gamma; }
 STBIDEF void   stbi_hdr_to_ldr_scale(float scale) { stbi__h2l_scale_i = 1/scale; }
+
+// Exposure for the HDR -> linear float decode path (stbi_loadf*). This is a
+// direct linear multiplier applied to the reconstructed RGBE values; it is
+// deliberately separate from stbi__h2l_scale_i above, which is stored
+// inverted for the 8-bit HDR->LDR tonemap path. Default 1.0 reproduces the
+// historical raw-RGBE float output exactly.
+static float stbi__hdr_exposure = 1.0f;
+
+STBIDEF void   stbi_hdr_set_exposure(float exposure) { stbi__hdr_exposure = exposure; }
+STBIDEF float  stbi_hdr_get_exposure(void)          { return stbi__hdr_exposure; }
+STBIDEF void   stbi_hdr_to_hdr_scale(float scale)   { stbi__hdr_exposure = scale; }
 
 
 //////////////////////////////////////////////////////////////////////////////
@@ -6948,7 +6990,71 @@ static void stbi__hdr_convert(float *output, stbi_uc *input, int req_comp, float
    }
 }
 
-static int stbi__hdr_load_pixels(stbi__context *s, float *hdr_data, int width, int height, int req_comp, int isrle, stbi_uc *scanline)
+/*
+ * Exposure stage for HDR float decoding, run strictly AFTER the RGBE
+ * reconstruction in stbi__hdr_convert(). The ordering contract is:
+ *
+ *   stage 1: file RGBE exponent byte + mantissa bytes -> linear float
+ *            radiance, using the canonical formula
+ *              C = (mantissa + 0.5) * 2^(E - (128 + 8)),  E == 0 -> 0
+ *            (this is the explut[] LUT above; it depends only on the file)
+ *   stage 2: multiply the reconstructed color channels by the user
+ *            exposure parameter, in float, with no quantization
+ *   stage 3: normalize the result into the finite float output range
+ *
+ * The exposure is never folded into explut (that would mix the file's
+ * encoded exponent with the exposure and change rounding/precision), and
+ * this stage never runs after 8-bit quantization. Legal RGBE values are
+ * always finite and below FLT_MAX/2, so at exposure == 1 this is a no-op
+ * and decoded results are bit-identical to the RGBE formula path.
+ */
+static float stbi__hdr_apply_exposure(float value, float exposure)
+{
+   float result;
+
+   // An exact zero (RGBE exponent byte 0) is black and stays black for any
+   // exposure, including +/-Inf/NaN; this also avoids the IEEE
+   // 0 * +/-Inf == NaN indeterminate case.
+   if (value == 0.0f)
+      return 0.0f;
+
+   result = value * exposure;
+
+   // IEEE-754 float arithmetic makes overflow -> +/-Inf and invalid
+   // operations -> NaN (no integer/undefined behavior here), but the float
+   // image API must return predictable extremes: saturate overflow to the
+   // finite float range and map a NaN result (e.g. a NaN exposure) to a
+   // deterministic black instead of leaking non-finite values.
+   if (result != result)        /* NaN */
+      return 0.0f;
+   if (result > FLT_MAX)
+      return FLT_MAX;
+   if (result < -FLT_MAX)
+      return -FLT_MAX;
+   return result;
+}
+
+/* Convert one RGBE pixel through all ordered HDR float decode stages.
+ * Only color channels are exposure-scaled; the constant alpha channel
+ * emitted for req_comp == 2/4 is left at 1. */
+static void stbi__hdr_convert_exposure(float *output, stbi_uc *input, int req_comp,
+                                        float explut[256], float exposure)
+{
+   int color_channels;
+   int k;
+
+   stbi__hdr_convert(output, input, req_comp, explut);
+
+   // Identity fast path: keep the exact raw RGBE result at the default.
+   if (exposure == 1.0f)
+      return;
+
+   color_channels = (req_comp <= 2) ? 1 : 3;
+   for (k = 0; k < color_channels; ++k)
+      output[k] = stbi__hdr_apply_exposure(output[k], exposure);
+}
+
+static int stbi__hdr_load_pixels(stbi__context *s, float *hdr_data, int width, int height, int req_comp, int isrle, stbi_uc *scanline, float exposure)
 {
    int x,y,k;
    stbi_uc rgbe[4];
@@ -6968,7 +7074,7 @@ static int stbi__hdr_load_pixels(stbi__context *s, float *hdr_data, int width, i
          isrle = 0;
          x = 0;
          for (;;) {
-            stbi__hdr_convert(hdr_data+(y*width + x)*req_comp, rgbe, req_comp, explut);
+            stbi__hdr_convert_exposure(hdr_data+(y*width + x)*req_comp, rgbe, req_comp, explut, exposure);
             ++x;
             if (x >= width) break;
             rgbe[0] = stbi__get8(s);
@@ -7004,13 +7110,13 @@ static int stbi__hdr_load_pixels(stbi__context *s, float *hdr_data, int width, i
          }
       }
       for (x=0; x < width; ++x)
-         stbi__hdr_convert(hdr_data+(y*width + x)*req_comp, scanline + x*4, req_comp, explut);
+         stbi__hdr_convert_exposure(hdr_data+(y*width + x)*req_comp, scanline + x*4, req_comp, explut, exposure);
    }
 
    return 1;
 }
 
-static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri)
+static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int req_comp, stbi__result_info *ri, float exposure)
 {
    char buffer[STBI__HDR_BUFLEN];
    char *token;
@@ -7078,7 +7184,7 @@ static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int re
       }
    }
 
-   if (!stbi__hdr_load_pixels(s, hdr_data, width, height, req_comp, isrle, scanline))
+   if (!stbi__hdr_load_pixels(s, hdr_data, width, height, req_comp, isrle, scanline, exposure))
    {
       STBI_FREE(hdr_data);
       hdr_data = NULL;
