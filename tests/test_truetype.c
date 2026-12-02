@@ -50,17 +50,20 @@ int main(int argc, char **argv)
          len = len;
 
       for (i=1; i < 10; ++i) {
-         int ilen;
+         int ilen, p;
          memset(decode, 0xff, 10);
          ilen = stbtt__ConvertUTF16BEtoUTF8(decode, i, (char*) buffer, 2);
-         if (len >= 0)
-            assert(ilen >= 0 && ilen <= len);
-         if (ilen >= 0) {
-            for (w=0; w < ilen; ++w)
-               assert((unsigned char) decode[w] != 0xff);
-            for (w=0; w < ilen-1; ++w)
-               assert(decode[w] != 0);
-            assert(decode[w] == 0);
+         if (len >= 0) {
+            // the return value always reports the full length including the NUL,
+            // even when the buffer only held a complete-character prefix
+            assert(ilen == len);
+            // everything before the NUL was written, and the NUL fits in the buffer
+            for (p=0; p < i && decode[p] != 0; ++p)
+               assert((unsigned char) decode[p] != 0xff);
+            assert(p < i);
+         } else {
+            // malformed input fails and is not presented as another valid name
+            assert(ilen == -1);
          }
          for (w=i; w < 10; ++w)
             assert((unsigned char) decode[w] == 0xff);
@@ -76,17 +79,17 @@ int main(int argc, char **argv)
          len = len;
 
       for (i=1; i < 10; ++i) {
-         int ilen;
+         int ilen, p;
          memset(decode, 0xff, 10);
          ilen = stbtt__ConvertUTF16BEtoUTF8(decode, i, (char*) buffer, 2);
-         if (len >= 0)
-            assert(ilen >= 0 && ilen <= len);
-         if (ilen >= 0) {
-            for (w=0; w < ilen; ++w)
-               assert((unsigned char) decode[w] != 0xff);
-            for (w=0; w < ilen-1; ++w)
-               assert(decode[w] != 0);
-            assert(decode[w] == 0);
+         if (len >= 0) {
+            // same identity: truncated writes keep the full-length meaning
+            assert(ilen == len);
+            for (p=0; p < i && decode[p] != 0; ++p)
+               assert((unsigned char) decode[p] != 0xff);
+            assert(p < i);
+         } else {
+            assert(ilen == -1);
          }
          for (w=i; w < 10; ++w)
             assert((unsigned char) decode[w] == 0xff);
