@@ -1,4 +1,4 @@
-// stb_dxt.h - v1.13 - DXT1/DXT5 compressor - public domain
+// stb_dxt.h - v1.14 - DXT1/DXT5 compressor - public domain
 // original by fabian "ryg" giesen - ported to C by stb
 // use '#define STB_DXT_IMPLEMENTATION' before including to create the implementation
 //
@@ -10,6 +10,13 @@
 //     You can turn on dithering and "high quality" using mode.
 //
 // version history
+//   v1.14  - for BC3 blocks with partial/transparent alpha, fit RGB with
+//            source-alpha weighted reconstruction SSE (weighted PCA seed,
+//            weighted least-squares endpoint refinement, exact nearest
+//            palette index selection, best-candidate selection); alpha
+//            encoding, block layout, the BC1 path and fully opaque output
+//            are unchanged/byte-compatible; HQ search is a superset of
+//            normal so its weighted error is never higher.
 //   v1.13  - (stb) fix warning
 //   v1.12  - (ryg) fix bug in single-color table generator
 //   v1.11  - (ryg) avoid racy global init, better single-color tables, remove dither
@@ -545,6 +552,415 @@ static void stb__CompressColorBlock(unsigned char *dest, unsigned char *block, i
   dest[7] = (unsigned char) (mask >> 24);
 }
 
+/****************************************************************************/
+/* Alpha-weighted color block compression.
+ *
+ * For BC3 (DXT5) blocks the color fit must reflect how much each texel
+ * contributes to the final image: a texel's RGB reconstruction error is
+ * weighted by its source alpha. Fully transparent texels (alpha == 0) do
+ * not influence the color endpoints or index choices at all, and
+ * semi-transparent texels participate with their alpha weight.
+ *
+ * The search below keeps the same BC3 color block layout and the same
+ * decoder-facing palette math as the legacy compressor; it only changes how
+ * endpoints and indices are chosen for blocks that contain partial alpha.
+ * Every candidate is scored with the exact source-alpha weighted RGB
+ * squared error of the encoded (decoded) block, and the best candidate is
+ * kept. The high-quality schedule is a strict superset of the normal one,
+ * so its weighted error can never be worse.
+ */
+
+typedef struct {
+   unsigned short a, b;   /* color0/color1 packed RGB565, decoder order */
+   unsigned int mask;     /* 2-bit indices, pixel i at bits 2*i */
+   long long cost;        /* sum_i alpha_i * RGB reconstruction SSE */
+} stb__DxtWColorCandidate;
+
+// Build the four decoded palette colors (stride 4, as stb__EvalColors).
+static void stb__WPalette(unsigned char pal[16], unsigned short a, unsigned short b)
+{
+   stb__EvalColors(pal, a, b);
+}
+
+// RGB squared distance between one source pixel and palette entry j.
+static long long stb__WPixelDist(const unsigned char *px, const unsigned char pal[16], int j)
+{
+   int dr = (int)pal[j*4+0] - (int)px[0];
+   int dg = (int)pal[j*4+1] - (int)px[1];
+   int db = (int)pal[j*4+2] - (int)px[2];
+   return (long long)dr*dr + (long long)dg*dg + (long long)db*db;
+}
+
+// Weighted reconstruction cost for a fixed index mask.
+static long long stb__WScoreMask(const unsigned char *rgba, const int *w,
+                                 const unsigned char pal[16], unsigned int mask)
+{
+   long long cost = 0;
+   int i;
+   for (i = 0; i < 16; ++i) {
+      int j = (mask >> (2*i)) & 3u;
+      cost += (long long) w[i] * stb__WPixelDist(rgba + i*4, pal, j);
+   }
+   return cost;
+}
+
+// Choose the nearest palette entry per pixel (the alpha weight is common
+// to all four entries of a pixel, so the per-pixel choice is the plain
+// RGB nearest match) and return the resulting mask and weighted cost.
+static unsigned int stb__WAssignMask(const unsigned char *rgba, const int *w,
+                                      const unsigned char pal[16], long long *costOut)
+{
+   unsigned int mask = 0;
+   long long cost = 0;
+   int i;
+   for (i = 0; i < 16; ++i) {
+      const unsigned char *px = rgba + i*4;
+      int j, bestj = 0;
+      long long bestd = stb__WPixelDist(px, pal, 0);
+      for (j = 1; j < 4; ++j) {
+         long long d = stb__WPixelDist(px, pal, j);
+         if (d < bestd) { bestd = d; bestj = j; }
+      }
+      mask |= (unsigned int) bestj << (2*i);
+      cost += (long long) w[i] * bestd;
+   }
+   if (costOut) *costOut = cost;
+   return mask;
+}
+
+// Weighted PCA endpoint seed: same principal-axis idea as
+// stb__OptimizeColorsBlock, but mean/covariance/extremes use source-alpha
+// weights, so transparent texels cannot move the axis or supply endpoints.
+static void stb__WOptimizeColorsBlock(const unsigned char *block,
+                                      const unsigned char *alphaSrc,
+                                      unsigned short *pmax16, unsigned short *pmin16)
+{
+   int w[16];
+   int mu[3], minv[3], maxv[3];
+   long long cov[6];
+   float covf[6], vfr, vfg, vfb, magn;
+   int v_r, v_g, v_b;
+   const unsigned char *minp, *maxp;
+   int mind, maxd, haveExt;
+   int ch, i, iter, W;
+
+   W = 0;
+   for (i = 0; i < 16; ++i) {
+      w[i] = alphaSrc[i*4+3];
+      W += w[i];
+   }
+   if (W <= 0) { // no participating texel: fall back to the stock seed
+      stb__OptimizeColorsBlock((unsigned char *) block, pmax16, pmin16);
+      return;
+   }
+
+   for (ch = 0; ch < 3; ++ch) {
+      const unsigned char *bp = block + ch;
+      long long sum = 0;
+      int mn = 0, mx = 0, have = 0;
+      for (i = 0; i < 16; ++i) {
+         int v = bp[i*4];
+         sum += (long long) w[i] * v;
+         if (w[i] > 0) {
+            if (!have) { mn = mx = v; have = 1; }
+            else if (v < mn) mn = v;
+            else if (v > mx) mx = v;
+         }
+      }
+      mu[ch] = (int) ((sum + W/2) / W);
+      minv[ch] = mn;
+      maxv[ch] = mx;
+   }
+
+   for (i = 0; i < 6; ++i) cov[i] = 0;
+   for (i = 0; i < 16; ++i) {
+      long long r, g, b;
+      if (w[i] == 0) continue;
+      r = (long long) block[i*4+0] - mu[0];
+      g = (long long) block[i*4+1] - mu[1];
+      b = (long long) block[i*4+2] - mu[2];
+      cov[0] += (long long) w[i] * r*r;
+      cov[1] += (long long) w[i] * r*g;
+      cov[2] += (long long) w[i] * r*b;
+      cov[3] += (long long) w[i] * g*g;
+      cov[4] += (long long) w[i] * g*b;
+      cov[5] += (long long) w[i] * b*b;
+   }
+
+   for (i = 0; i < 6; ++i)
+      covf[i] = (float) cov[i] / 255.0f;
+
+   vfr = (float) (maxv[0] - minv[0]);
+   vfg = (float) (maxv[1] - minv[1]);
+   vfb = (float) (maxv[2] - minv[2]);
+
+   for (iter = 0; iter < 4; ++iter) {
+      float r = vfr*covf[0] + vfg*covf[1] + vfb*covf[2];
+      float g = vfr*covf[1] + vfg*covf[3] + vfb*covf[4];
+      float b = vfr*covf[2] + vfg*covf[4] + vfb*covf[5];
+      vfr = r; vfg = g; vfb = b;
+   }
+
+   magn = STBD_FABS(vfr);
+   if (STBD_FABS(vfg) > magn) magn = STBD_FABS(vfg);
+   if (STBD_FABS(vfb) > magn) magn = STBD_FABS(vfb);
+
+   if (magn < 4.0f) { // too small, default to luminance
+      v_r = 299;
+      v_g = 587;
+      v_b = 114;
+   } else {
+      magn = 512.0f / magn;
+      v_r = (int) (vfr * magn);
+      v_g = (int) (vfg * magn);
+      v_b = (int) (vfb * magn);
+   }
+
+   minp = maxp = (const unsigned char *) block;
+   mind = maxd = 0;
+   haveExt = 0;
+   for (i = 0; i < 16; ++i) {
+      int dot;
+      if (w[i] == 0) continue;
+      dot = block[i*4+0]*v_r + block[i*4+1]*v_g + block[i*4+2]*v_b;
+      if (!haveExt) {
+         mind = maxd = dot;
+         minp = maxp = block + i*4;
+         haveExt = 1;
+      } else {
+         if (dot < mind) { mind = dot; minp = block + i*4; }
+         if (dot > maxd) { maxd = dot; maxp = block + i*4; }
+      }
+   }
+
+   *pmax16 = stb__As16Bit(maxp[0], maxp[1], maxp[2]);
+   *pmin16 = stb__As16Bit(minp[0], minp[1], minp[2]);
+}
+
+// One weighted least-squares endpoint update for a fixed index assignment.
+// The palette reconstruction is linear in the two endpoint colors with the
+// DXT interpolation coefficients; weights are the source alphas. Solves the
+// 2x2 normal equations per channel and re-quantizes through the same
+// RGB565 rounding tables as the legacy refinement. Returns 0 when the
+// system is singular (all participating texels share one index) or the
+// quantized endpoints did not change.
+static int stb__WRefineStep(const unsigned char *rgba, const int *w,
+                            unsigned int mask,
+                            unsigned short *pa, unsigned short *pb)
+{
+   static const double coef0[4] = { 1.0, 0.0, 2.0/3.0, 1.0/3.0 }; /* c0 coefficient */
+   static const double coef1[4] = { 0.0, 1.0, 1.0/3.0, 2.0/3.0 }; /* c1 coefficient */
+   double a00 = 0, a01 = 0, a11 = 0;
+   double du[3] = { 0, 0, 0 }, dv[3] = { 0, 0, 0 };
+   double det;
+   unsigned short na, nb;
+   int i, c;
+
+   for (i = 0; i < 16; ++i) {
+      int j = (mask >> (2*i)) & 3u;
+      double ww = (double) w[i];
+      double al = coef0[j], be = coef1[j];
+      a00 += ww * al*al;
+      a01 += ww * al*be;
+      a11 += ww * be*be;
+      for (c = 0; c < 3; ++c) {
+         double t = (double) rgba[i*4+c] / 255.0;
+         du[c] += ww * al * t;
+         dv[c] += ww * be * t;
+      }
+   }
+
+   det = a00*a11 - a01*a01;
+   if (!(det > 1e-12)) return 0;
+
+   {
+      double ur = (du[0]*a11 - dv[0]*a01) / det;
+      double ug = (du[1]*a11 - dv[1]*a01) / det;
+      double ub = (du[2]*a11 - dv[2]*a01) / det;
+      double vr = (dv[0]*a00 - du[0]*a01) / det;
+      double vg = (dv[1]*a00 - du[1]*a01) / det;
+      double vb = (dv[2]*a00 - du[2]*a01) / det;
+
+      na  = (unsigned short) (stb__Quantize5((float) ur) << 11);
+      na |= (unsigned short) (stb__Quantize6((float) ug) << 5);
+      na |= (unsigned short) stb__Quantize5((float) ub);
+      nb  = (unsigned short) (stb__Quantize5((float) vr) << 11);
+      nb |= (unsigned short) (stb__Quantize6((float) vg) << 5);
+      nb |= (unsigned short) stb__Quantize5((float) vb);
+   }
+
+   if (na == *pa && nb == *pb) return 0;
+   *pa = na;
+   *pb = nb;
+   return 1;
+}
+
+// Alternating weighted endpoint least-squares updates and exact per-pixel
+// index selection. The best candidate seen (scored with the exact weighted
+// decoded RGB error) is returned, so running more rounds can only improve
+// the result.
+static stb__DxtWColorCandidate stb__WRefineSeed(const unsigned char *rgba, const int *w,
+                                                 unsigned short a, unsigned short b,
+                                                 unsigned int mask0, int haveMask,
+                                                 int rounds)
+{
+   unsigned char pal[16];
+   stb__DxtWColorCandidate best, cur;
+   int r;
+
+   best.a = cur.a = a;
+   best.b = cur.b = b;
+   best.mask = cur.mask = mask0;
+
+   stb__WPalette(pal, a, b);
+   if (haveMask) {
+      best.cost = cur.cost = stb__WScoreMask(rgba, w, pal, mask0);
+   } else {
+      unsigned int m = stb__WAssignMask(rgba, w, pal, &best.cost);
+      cur.cost = best.cost;
+      best.mask = cur.mask = m;
+   }
+
+   for (r = 0; r < rounds; ++r) {
+      unsigned short na = cur.a, nb = cur.b;
+      unsigned char pal2[16];
+      unsigned int nmask;
+      long long ncost;
+
+      if (!stb__WRefineStep(rgba, w, cur.mask, &na, &nb))
+         break;
+
+      stb__WPalette(pal2, na, nb);
+      nmask = stb__WAssignMask(rgba, w, pal2, &ncost);
+
+      cur.a = na;
+      cur.b = nb;
+      cur.mask = nmask;
+      cur.cost = ncost;
+      if (ncost < best.cost)
+         best = cur;
+   }
+
+   return best;
+}
+
+// Color block compression with source-alpha weighted RGB fitting.
+static void stb__CompressColorBlockWeighted(unsigned char *dest,
+                                            const unsigned char *block,
+                                            const unsigned char *alphaSrc,
+                                            int mode)
+{
+   int w[16];
+   int W = 0, i, ch, npool = 0, highqual;
+   stb__DxtWColorCandidate pool[10];
+   stb__DxtWColorCandidate best, cand;
+   unsigned char pal[16], tmp[8];
+   unsigned short nA, nB, hA, hB, wA, wB, uA, uB;
+   unsigned int nM, hM;
+   int mu[3];
+
+   for (i = 0; i < 16; ++i) {
+      w[i] = alphaSrc[i*4+3];
+      W += w[i];
+   }
+
+   // No alpha contribution at all: preserve the legacy result exactly.
+   if (W == 0) {
+      stb__CompressColorBlock(dest, (unsigned char *) block, mode);
+      return;
+   }
+
+   highqual = (mode & STB_DXT_HIGHQUAL) ? 1 : 0;
+
+   // Candidate 1: optimal single-color encoding of the alpha-weighted mean.
+   for (ch = 0; ch < 3; ++ch) {
+      long long sum = 0;
+      for (i = 0; i < 16; ++i)
+         sum += (long long) w[i] * block[i*4+ch];
+      mu[ch] = (int) ((sum + W/2) / W);
+   }
+   cand.a = (unsigned short) ((stb__OMatch5[mu[0]][0] << 11) |
+                               (stb__OMatch6[mu[1]][0] << 5) |
+                               stb__OMatch5[mu[2]][0]);
+   cand.b = (unsigned short) ((stb__OMatch5[mu[0]][1] << 11) |
+                               (stb__OMatch6[mu[1]][1] << 5) |
+                               stb__OMatch5[mu[2]][1]);
+   cand.mask = 0xaaaaaaaau;
+   stb__WPalette(pal, cand.a, cand.b);
+   cand.cost = stb__WScoreMask(block, w, pal, cand.mask);
+   pool[npool++] = cand;
+
+   // Candidate 2: the legacy NORMAL encoder result, scored under the
+   // weighted objective (so the new search can never regress vs legacy).
+   stb__CompressColorBlock(tmp, (unsigned char *) block, STB_DXT_NORMAL);
+   nA = (unsigned short)(tmp[0] | (tmp[1] << 8));
+   nB = (unsigned short)(tmp[2] | (tmp[3] << 8));
+   nM = (unsigned int) tmp[4] | ((unsigned int) tmp[5] << 8) |
+        ((unsigned int) tmp[6] << 16) | ((unsigned int) tmp[7] << 24);
+   cand.a = nA; cand.b = nB; cand.mask = nM;
+   stb__WPalette(pal, cand.a, cand.b);
+   cand.cost = stb__WScoreMask(block, w, pal, cand.mask);
+   pool[npool++] = cand;
+
+   // Candidate 3: weighted PCA seed refined with the weighted objective.
+   stb__WOptimizeColorsBlock(block, alphaSrc, &wA, &wB);
+   pool[npool++] = stb__WRefineSeed(block, w, wA, wB, 0, 0, 3);
+
+   // Candidate 4: stock (unweighted) PCA seed refined with the weighted
+   // objective and exact index selection.
+   stb__OptimizeColorsBlock((unsigned char *) block, &uA, &uB);
+   pool[npool++] = stb__WRefineSeed(block, w, uA, uB, 0, 0, 3);
+
+   // Candidate 5: weighted polish of the legacy NORMAL block itself.
+   pool[npool++] = stb__WRefineSeed(block, w, nA, nB, nM, 1, 3);
+
+   if (highqual) {
+      // HQ repeats the same search with more refinement rounds and also
+      // considers the legacy HIGHQUAL result. The base pool above is a
+      // subset of what is selected here, hence cost_HQ <= cost_NORMAL.
+      stb__CompressColorBlock(tmp, (unsigned char *) block, STB_DXT_HIGHQUAL);
+      hA = (unsigned short)(tmp[0] | (tmp[1] << 8));
+      hB = (unsigned short)(tmp[2] | (tmp[3] << 8));
+      hM = (unsigned int) tmp[4] | ((unsigned int) tmp[5] << 8) |
+           ((unsigned int) tmp[6] << 16) | ((unsigned int) tmp[7] << 24);
+      cand.a = hA; cand.b = hB; cand.mask = hM;
+      stb__WPalette(pal, cand.a, cand.b);
+      cand.cost = stb__WScoreMask(block, w, pal, cand.mask);
+      pool[npool++] = cand;
+
+      pool[npool++] = stb__WRefineSeed(block, w, wA, wB, 0, 0, 12);
+      pool[npool++] = stb__WRefineSeed(block, w, uA, uB, 0, 0, 12);
+      pool[npool++] = stb__WRefineSeed(block, w, nA, nB, nM, 1, 12);
+      pool[npool++] = stb__WRefineSeed(block, w, hA, hB, hM, 1, 12);
+   }
+
+   best = pool[0];
+   for (i = 1; i < npool; ++i)
+      if (pool[i].cost < best.cost)
+         best = pool[i];
+
+   // Write in the exact BC3 color block layout with the same endpoint
+   // ordering canonicalization as stb__CompressColorBlock.
+   {
+      unsigned short mx = best.a, mn = best.b;
+      unsigned int msk = best.mask;
+      if (mx < mn) {
+         unsigned short t = mn;
+         mn = mx;
+         mx = t;
+         msk ^= 0x55555555u;
+      }
+      dest[0] = (unsigned char) mx;
+      dest[1] = (unsigned char) (mx >> 8);
+      dest[2] = (unsigned char) mn;
+      dest[3] = (unsigned char) (mn >> 8);
+      dest[4] = (unsigned char) msk;
+      dest[5] = (unsigned char) (msk >> 8);
+      dest[6] = (unsigned char) (msk >> 16);
+      dest[7] = (unsigned char) (msk >> 24);
+   }
+}
+
 // Alpha block compression (this is easy for a change)
 static void stb__CompressAlphaBlock(unsigned char *dest,unsigned char *src, int stride)
 {
@@ -602,18 +1018,29 @@ void stb_compress_dxt_block(unsigned char *dest, const unsigned char *src, int a
 {
    unsigned char data[16][4];
    if (alpha) {
-      int i;
+      const unsigned char *alphaSrc = src; // original source: supplies per-pixel alpha weights
+      int i, allOpaque = 1;
       stb__CompressAlphaBlock(dest,(unsigned char*) src+3, 4);
       dest += 8;
       // make a new copy of the data in which alpha is opaque,
       // because code uses a fast test for color constancy
       memcpy(data, src, 4*16);
-      for (i=0; i < 16; ++i)
+      for (i=0; i < 16; ++i) {
+         if (alphaSrc[i*4+3] != 255)
+            allOpaque = 0;
          data[i][3] = 255;
-      src = &data[0][0];
+      }
+      if (allOpaque) {
+         // Fully opaque BC3: the weighted objective is identical to the
+         // unweighted one, so keep the legacy encoder result byte-for-byte.
+         stb__CompressColorBlock(dest,(unsigned char*) data,mode);
+      } else {
+         // Partial/transparent alpha: fit RGB with source-alpha weights.
+         stb__CompressColorBlockWeighted(dest,(unsigned char*) data, alphaSrc, mode);
+      }
+   } else {
+      stb__CompressColorBlock(dest,(unsigned char*) src,mode);
    }
-
-   stb__CompressColorBlock(dest,(unsigned char*) src,mode);
 }
 
 void stb_compress_bc4_block(unsigned char *dest, const unsigned char *src)
